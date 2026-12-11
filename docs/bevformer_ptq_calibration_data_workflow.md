@@ -70,4 +70,64 @@
 4. 单段检查通过后，扩展到 50 个 segment，并保存可供后续 ModelOpt PTQ 使用的校准数据/激活。
 5. 用独立验证集评估量化精度；标定样本和精度评估样本应分开。
 
-当前仓库的 `tools/inference_only/capture_fp32_reference.py` 面向固定的 Golden sequence，并未实现读取本 manifest、批量推进 NuScenes scene 状态或采集这 500 帧输入的流程。因此清单生成已完成，批量 FP32 capture 和 ModelOpt PTQ 尚未完成。
+`tools/inference_only/capture_fp32_reference.py` 面向固定的 Golden sequence。下文的 `tools/capture_nuscenes_calibration_inputs.py` 已实现按本 manifest 逐 scene 推进和采集目标帧；全量 Base capture 尚未完成，ModelOpt PTQ 也尚未完成。
+
+## 全量 temporal info 前置准备
+
+仓库当前 `/data/bevformer/nuscenes/nuscenes_infos_temporal_train.pkl` 是 NuScenes mini 数据（323 条 sample info），不能匹配全量 train manifest。先从移动硬盘的全量 `v1.0-trainval` 和本机 `/data/bevformer/can_bus` 生成独立的 temporal info 文件，避免覆盖 mini 数据：
+
+```bash
+mkdir -p /data/bevformer/nuscenes_trainval
+cd /home/eric/workspace/bevformer/BEVFormer
+/data/conda_envs/bevformer_export/bin/python - <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / 'tools'))
+from data_converter import nuscenes_converter
+
+nuscenes_converter.create_nuscenes_infos(
+    root_path='/media/eric/movedisk/data/nuSenes',
+    out_path='/data/bevformer/nuscenes_trainval',
+    can_bus_root_path='/data/bevformer',
+    info_prefix='nuscenes',
+    version='v1.0-trainval',
+    max_sweeps=10,
+)
+PY
+```
+
+预期生成 `nuscenes_infos_temporal_train.pkl` 和 `nuscenes_infos_temporal_val.pkl`。Capture 使用 train 文件；它会检查 manifest 中所有 warmup/target token 都存在，因此若误传 mini pkl 会在推理前报错。
+
+## FP32 顺序推理与输入保存
+
+工具：`tools/capture_nuscenes_calibration_inputs.py`
+
+工具会根据 manifest 对每个片段执行完整的 warmup 前缀和目标帧序列；切换片段时清空模型时序状态。只保存目标帧，不保存 warmup 帧。每个目标帧生成一个压缩 NPZ，包含：
+
+- `images`：经过当前 BEVFormer 配置 test pipeline 的 `[1, 6, 3, H, W]` FP32 图像 tensor；相机顺序按配置核对。
+- `prev_bev` 和 `use_prev_bev`：模型实际使用的历史 BEV 状态及有效标记。
+- `can_bus`、`shift`、`lidar2img`：与当前 stateful ONNX 输入边界对应的运动和几何输入。
+- `boxes_3d`、`scores_3d`、`labels_3d`：该目标帧的 FP32 检测结果。
+
+旁边的 `capture_manifest.json` 记录 checkpoint SHA256、帧 token/时间、相机路径、图像 hash、tensor 形状与数值范围、推理耗时和 GPU 峰值显存。工具不保存网络的全部中间层激活；这样避免把 Base 模型的大量中间张量都落盘。
+
+先跑一个片段检查数据通路：
+
+```bash
+cd /home/eric/workspace/bevformer/BEVFormer
+/data/conda_envs/bevformer_export/bin/python \
+  tools/capture_nuscenes_calibration_inputs.py \
+  --manifest /media/eric/movedisk/data/nuSenes/calibration/train_day_night_500.json \
+  --dataroot /media/eric/movedisk/data/nuSenes \
+  --ann-file /data/bevformer/nuscenes_trainval/nuscenes_infos_temporal_train.pkl \
+  --config projects/configs/bevformer/bevformer_base.py \
+  --checkpoint /home/eric/Downloads/bevformer_r101_dcn_24ep.pth \
+  --output /media/eric/movedisk/data/nuSenes/calibration/bevformer_base_capture_smoke \
+  --max-segments 1 \
+  --max-target-frames 1
+```
+
+确认输出 shape、检测结果、`prev_bev` 有效标记和显存后，去掉 `--max-segments 1` 并换一个新的 `--output` 目录运行全量。输出路径已存在时工具会拒绝覆盖。`--config` 和 `--checkpoint` 可一起改为 Tiny 的配置/权重；两者必须匹配。
+
+Capture 要求 PyTorch CUDA 可用。Base 的 BEV 和输入分辨率比 Tiny 大，正式跑全量前先完成单片段 smoke run，并检查 GPU 显存和移动硬盘剩余空间。
