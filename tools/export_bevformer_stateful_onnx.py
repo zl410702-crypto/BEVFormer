@@ -24,6 +24,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 from collections import Counter, deque
 from pathlib import Path
 
@@ -249,16 +250,28 @@ def audit_onnx(path):
     onnx.checker.check_model(model)
     counts = Counter((node.domain or 'ai.onnx', node.op_type)
                      for node in model.graph.node)
+    plugin_variant = os.environ.get('BEVFORMER_MSDA_PLUGIN', '').lower()
+    plugin_op_type = {
+        'trt': 'MultiScaleDeformableAttnTRT',
+        'trt2': 'MultiScaleDeformableAttnTRT2',
+    }.get(plugin_variant)
+    if plugin_variant and plugin_op_type is None:
+        raise ValueError('Unsupported BEVFORMER_MSDA_PLUGIN: {}'.format(
+            plugin_variant))
+    custom_domain = 'bevformer_trt' if plugin_op_type else CUSTOM_DOMAIN
+    custom_op_type = plugin_op_type or CUSTOM_OP_TYPE
     custom_nodes = [node for node in model.graph.node
-                    if node.domain == CUSTOM_DOMAIN and
-                    node.op_type == CUSTOM_OP_TYPE]
+                    if node.domain == custom_domain and
+                    node.op_type == custom_op_type]
     if len(custom_nodes) != 12:
-        raise RuntimeError('Expected 12 custom nodes, found {}'.format(
-            len(custom_nodes)))
+        raise RuntimeError('Expected 12 {} custom nodes, found {}'.format(
+            custom_op_type, len(custom_nodes)))
     invalid_custom = [node.name for node in custom_nodes
-                      if len(node.input) != 5 or
-                      not any(attribute.name == 'im2col_step' and
-                              attribute.i == 64 for attribute in node.attribute)]
+                      if len(node.input) != 5 or (
+                          not plugin_op_type and
+                          not any(attribute.name == 'im2col_step' and
+                                  attribute.i == 64
+                                  for attribute in node.attribute))]
     if invalid_custom:
         raise RuntimeError('Invalid custom node schema: {}'.format(
             invalid_custom))
@@ -278,7 +291,9 @@ def audit_onnx(path):
             'reaches_graph_output': bool(values & output_names),
             'custom_node_count_downstream': sum(
                 1 for index in nodes
-                if model.graph.node[index].domain == CUSTOM_DOMAIN),
+                if (model.graph.node[index].domain == CUSTOM_DOMAIN or
+                    (plugin_op_type and
+                     model.graph.node[index].op_type == plugin_op_type))),
         }
         if not dependencies[name]['reaches_graph_output']:
             raise RuntimeError('Input is not connected to output: {}'.format(
@@ -304,9 +319,10 @@ def audit_onnx(path):
                     'version': item.version} for item in model.opset_import],
         'node_count': len(model.graph.node), 'inputs': inputs,
         'outputs': outputs,
-        'custom_ops': {'domain': CUSTOM_DOMAIN, 'op_type': CUSTOM_OP_TYPE,
+        'custom_ops': {'domain': custom_domain or 'ai.onnx',
+                       'op_type': custom_op_type,
                        'count': len(custom_nodes), 'input_count': 5,
-                       'im2col_step': 64},
+                       'im2col_step': None if plugin_op_type else 64},
         'input_dependencies': dependencies,
         'alignment_standard_ops': alignment_ops,
         'grid_sample_node_count': sum(

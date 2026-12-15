@@ -4,6 +4,8 @@
 #  Modified by Zhiqi Li
 # ---------------------------------------------
 
+import os
+
 import torch
 from torch.cuda.amp import custom_bwd, custom_fwd
 from torch.autograd.function import Function, once_differentiable
@@ -161,3 +163,90 @@ class MultiScaleDeformableAttnFunction_fp32(Function):
 
         return grad_value, None, None, \
             grad_sampling_loc, grad_attn_weight, None
+
+
+class _MultiScaleDeformableAttnTRTFunction(Function):
+    """Export the pre-softmax MSDA inputs expected by the legacy TRT plugin."""
+
+    plugin_op_type = 'MultiScaleDeformableAttnTRT'
+    plugin_onnx_domain = 'bevformer_trt'
+
+    @staticmethod
+    def symbolic(g, value, value_spatial_shapes, reference_points,
+                 sampling_offsets, attention_weights):
+        value_spatial_shapes = g.op(
+            'Cast', value_spatial_shapes, to_i=6)  # TensorRT INT32 contract
+        return g.op(
+            '{}::{}'.format(
+                _MultiScaleDeformableAttnTRTFunction.plugin_onnx_domain,
+                _MultiScaleDeformableAttnTRTFunction.plugin_op_type),
+            value, value_spatial_shapes, reference_points, sampling_offsets,
+            attention_weights, plugin_version_s='1', plugin_namespace_s='')
+
+    @staticmethod
+    def forward(ctx, value, value_spatial_shapes, reference_points,
+                sampling_offsets, attention_weights):
+        num_heads, channels = value.shape[2:]
+        num_levels = value_spatial_shapes.shape[0]
+        batch, num_queries = reference_points.shape[:2]
+        points_per_group = reference_points.shape[-1] // 2
+        sampling_offsets = sampling_offsets.view(
+            batch, num_queries, num_heads, num_levels, -1,
+            points_per_group, 2)
+        points_per_level = sampling_offsets.shape[4] * points_per_group
+        offset_normalizer = torch.stack(
+            [value_spatial_shapes[..., 1], value_spatial_shapes[..., 0]], -1)
+        sampling_locations = reference_points.view(
+            batch, num_queries, 1, 1, 1, points_per_group, 2
+        ) + sampling_offsets / offset_normalizer.view(
+            1, 1, 1, num_levels, 1, 1, 2)
+        sampling_locations = sampling_locations.view(
+            batch, num_queries, num_heads, num_levels, points_per_level, 2)
+        attention_weights = attention_weights.view(
+            batch, num_queries, num_heads, num_levels * points_per_level
+        ).softmax(-1).view(
+            batch, num_queries, num_heads, num_levels, points_per_level)
+        value_level_start_index = torch.zeros_like(value_spatial_shapes[:, 0])
+        value_level_start_index[1:] = torch.cumsum(
+            value_spatial_shapes[:, 0] * value_spatial_shapes[:, 1], dim=0)[:-1]
+        output = ext_module.ms_deform_attn_forward(
+            value, value_spatial_shapes, value_level_start_index,
+            sampling_locations, attention_weights, im2col_step=batch)
+        return output.view(batch, num_queries, num_heads, channels)
+
+
+class MultiScaleDeformableAttnTRTFunction(
+        _MultiScaleDeformableAttnTRTFunction):
+    """Legacy scalar-half plugin custom node."""
+
+
+class MultiScaleDeformableAttnTRT2Function(
+        _MultiScaleDeformableAttnTRTFunction):
+    """Legacy half2 plugin custom node."""
+
+    @staticmethod
+    def symbolic(g, value, value_spatial_shapes, reference_points,
+                 sampling_offsets, attention_weights):
+        value_spatial_shapes = g.op(
+            'Cast', value_spatial_shapes, to_i=6)  # TensorRT INT32 contract
+        return g.op(
+            '{}::MultiScaleDeformableAttnTRT2'.format(
+                _MultiScaleDeformableAttnTRTFunction.plugin_onnx_domain),
+            value, value_spatial_shapes, reference_points, sampling_offsets,
+            attention_weights, plugin_version_s='1', plugin_namespace_s='')
+
+
+def get_msda_trt_function():
+    """Return a legacy TRT plugin Function only for an explicit ONNX export."""
+    if not torch.onnx.is_in_onnx_export():
+        return None
+    variant = os.environ.get('BEVFORMER_MSDA_PLUGIN', '').lower()
+    if variant == 'trt':
+        return MultiScaleDeformableAttnTRTFunction
+    if variant == 'trt2':
+        return MultiScaleDeformableAttnTRT2Function
+    if variant:
+        raise ValueError(
+            'BEVFORMER_MSDA_PLUGIN must be "trt" or "trt2", got {!r}'
+            .format(variant))
+    return None

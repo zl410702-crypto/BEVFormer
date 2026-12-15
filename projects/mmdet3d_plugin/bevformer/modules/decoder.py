@@ -25,7 +25,7 @@ from mmcv.utils import (ConfigDict, build_from_cfg, deprecated_api_warning,
 
 from mmcv.utils import ext_loader
 from .multi_scale_deformable_attn_function import MultiScaleDeformableAttnFunction_fp32, \
-    MultiScaleDeformableAttnFunction_fp16
+    MultiScaleDeformableAttnFunction_fp16, get_msda_trt_function
 
 ext_module = ext_loader.load_ext(
     '_ext', ['ms_deform_attn_backward', 'ms_deform_attn_forward'])
@@ -297,11 +297,12 @@ class CustomMSDeformableAttention(BaseModule):
             value = value.masked_fill(key_padding_mask[..., None], 0.0)
         value = value.view(bs, num_value, self.num_heads, -1)
 
-        sampling_offsets = self.sampling_offsets(query).view(
+        sampling_offsets_raw = self.sampling_offsets(query).view(
             bs, num_query, self.num_heads, self.num_levels, self.num_points, 2)
-        attention_weights = self.attention_weights(query).view(
+        sampling_offsets = sampling_offsets_raw
+        attention_logits = self.attention_weights(query).view(
             bs, num_query, self.num_heads, self.num_levels * self.num_points)
-        attention_weights = attention_weights.softmax(-1)
+        attention_weights = attention_logits.softmax(-1)
 
         attention_weights = attention_weights.view(bs, num_query,
                                                    self.num_heads,
@@ -329,9 +330,21 @@ class CustomMSDeformableAttention(BaseModule):
                 MultiScaleDeformableAttnFunction = MultiScaleDeformableAttnFunction_fp32
             else:
                 MultiScaleDeformableAttnFunction = MultiScaleDeformableAttnFunction_fp32
-            output = MultiScaleDeformableAttnFunction.apply(
-                value, spatial_shapes, level_start_index, sampling_locations,
-                attention_weights, self.im2col_step)
+            plugin_function = get_msda_trt_function()
+            if plugin_function is not None:
+                if reference_points.shape[-1] != 2:
+                    raise ValueError(
+                        'Legacy MSDA plugins require 2D reference points')
+                output = plugin_function.apply(
+                    value, spatial_shapes,
+                    reference_points.reshape(bs, num_query, 1, -1),
+                    sampling_offsets_raw.reshape(
+                        bs, num_query, self.num_heads, -1), attention_logits)
+                output = output.flatten(2)
+            else:
+                output = MultiScaleDeformableAttnFunction.apply(
+                    value, spatial_shapes, level_start_index,
+                    sampling_locations, attention_weights, self.im2col_step)
         else:
             output = multi_scale_deformable_attn_pytorch(
                 value, spatial_shapes, sampling_locations, attention_weights)

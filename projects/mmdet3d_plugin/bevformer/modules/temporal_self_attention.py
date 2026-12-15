@@ -5,7 +5,8 @@
 # ---------------------------------------------
 
 from projects.mmdet3d_plugin.models.utils.bricks import run_time
-from .multi_scale_deformable_attn_function import MultiScaleDeformableAttnFunction_fp32
+from .multi_scale_deformable_attn_function import (
+    MultiScaleDeformableAttnFunction_fp32, get_msda_trt_function)
 from mmcv.ops.multi_scale_deform_attn import multi_scale_deformable_attn_pytorch
 import warnings
 import torch
@@ -206,9 +207,9 @@ class TemporalSelfAttention(BaseModule):
         sampling_offsets = self.sampling_offsets(query)
         sampling_offsets = sampling_offsets.view(
             bs, num_query, self.num_heads,  self.num_bev_queue, self.num_levels, self.num_points, 2)
-        attention_weights = self.attention_weights(query).view(
+        attention_logits = self.attention_weights(query).view(
             bs, num_query,  self.num_heads, self.num_bev_queue, self.num_levels * self.num_points)
-        attention_weights = attention_weights.softmax(-1)
+        attention_weights = attention_logits.softmax(-1)
 
         attention_weights = attention_weights.view(bs, num_query,
                                                    self.num_heads,
@@ -220,6 +221,35 @@ class TemporalSelfAttention(BaseModule):
             .reshape(bs*self.num_bev_queue, num_query, self.num_heads, self.num_levels, self.num_points).contiguous()
         sampling_offsets = sampling_offsets.permute(0, 3, 1, 2, 4, 5, 6)\
             .reshape(bs*self.num_bev_queue, num_query, self.num_heads, self.num_levels, self.num_points, 2)
+
+        plugin_function = get_msda_trt_function()
+        if plugin_function is not None:
+            if reference_points.shape[-1] != 2:
+                raise ValueError('Legacy MSDA plugins require 2D reference points')
+            plugin_reference_points = reference_points
+            if plugin_reference_points.shape[0] != value.shape[0]:
+                plugin_reference_points = plugin_reference_points.repeat_interleave(
+                    self.num_bev_queue, dim=0)
+            plugin_logits = attention_logits.view(
+                bs, num_query, self.num_heads, self.num_bev_queue,
+                self.num_levels, self.num_points).permute(
+                    0, 3, 1, 2, 4, 5).reshape(
+                        bs * self.num_bev_queue, num_query, self.num_heads, -1)
+            output = plugin_function.apply(
+                value, spatial_shapes,
+                plugin_reference_points.reshape(
+                    value.shape[0], num_query, 1, -1),
+                sampling_offsets.reshape(
+                    bs * self.num_bev_queue, num_query, self.num_heads, -1),
+                plugin_logits)
+            output = output.flatten(2).permute(1, 2, 0)
+            output = output.view(
+                num_query, embed_dims, bs, self.num_bev_queue).mean(-1)
+            output = output.permute(2, 0, 1)
+            output = self.output_proj(output)
+            if not self.batch_first:
+                output = output.permute(1, 0, 2)
+            return self.dropout(output) + identity
 
         if reference_points.shape[-1] == 2:
             offset_normalizer = torch.stack(
