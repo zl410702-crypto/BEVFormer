@@ -23,7 +23,7 @@ from run_golden_sample import import_plugin, pipeline_image_tensor, validate_pip
 from projects.mmdet3d_plugin.core.bbox.coders.nms_free_coder import NMSFreeCoder
 
 
-def resource_guard():
+def resource_guard(max_gpu_memory_mib=6000):
     """Stop before exhausting RAM or overheating. Completed scenes are resumable."""
     while True:
         try:
@@ -34,7 +34,7 @@ def resource_guard():
             available = next(int(line.split()[1]) * 1024
                              for line in Path('/proc/meminfo').read_text().splitlines()
                              if line.startswith('MemAvailable:'))
-            if gpu > 6000 or temp >= 84 or available < 3 * 1024**3:
+            if gpu > max_gpu_memory_mib or temp >= 84 or available < 3 * 1024**3:
                 print('Resource guard stopped evaluation', gpu, temp, available, flush=True)
                 os._exit(3)
         except Exception as exc:
@@ -156,12 +156,16 @@ def main():
                         help='Limit inference for a smoke run, zero means full val')
     parser.add_argument('--scenes-per-run', type=int, default=0,
                         help='Stop after this many newly completed scenes')
+    parser.add_argument('--max-gpu-memory-mib', type=int, default=6000,
+                        help='Stop if total GPU memory usage exceeds this limit')
     args = parser.parse_args()
     if args.phase == 'infer' and not all((args.engine, args.plugin, args.library)):
         parser.error('infer requires engine, plugin and library')
     if args.phase == 'evaluate' and args.max_scenes:
         parser.error('evaluation requires the full validation split')
-    threading.Thread(target=resource_guard, daemon=True).start()
+    if args.max_gpu_memory_mib <= 0:
+        parser.error('--max-gpu-memory-mib must be positive')
+    threading.Thread(target=resource_guard, args=(args.max_gpu_memory_mib,), daemon=True).start()
     torch.set_num_threads(1)
     torch.set_grad_enabled(False)
     cfg = Config.fromfile(args.config)
