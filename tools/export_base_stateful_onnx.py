@@ -64,6 +64,8 @@ def main():
     with torch.no_grad(), deployment_export_overrides():
         torch.onnx.export(
             wrapper, inputs, str(trace), opset_version=13, do_constant_folding=False,
+            # PyTorch 1.9 runs Conv-BN fusion in EVAL mode even when constant folding is off.
+            training=torch.onnx.TrainingMode.PRESERVE,
             input_names=['images', 'prev_bev', 'can_bus', 'shift', 'lidar2img', 'use_prev_bev'],
             output_names=['all_cls_scores', 'all_bbox_preds', 'bev_embed'])
     deployment = onnx.load(trace)
