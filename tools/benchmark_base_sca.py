@@ -17,6 +17,7 @@ from mmdet3d.models import build_model
 from deployment.bevformer_stateful_onnx_wrapper import (
     BEVFormerStatefulONNXWrapper, static_spatial_cross_attention_forward,
 )
+from deployment.sca_query_compaction import shared_projection_sca
 from export_bevformer_stateful_onnx import prepare_runtime_meta, tensor_inputs
 from run_golden_sample import find_sample_index, import_plugin, validate_pipeline_item
 
@@ -30,7 +31,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('checkpoint', 'dataroot', 'ann-file', 'golden'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--shared-projection', action='store_true')
+    parser.add_argument('--block-size', type=int, default=1024)
     args = parser.parse_args()
+    if args.block_size <= 0:
+        parser.error('--block-size must be positive')
     torch.set_num_threads(1)
     torch.cuda.set_per_process_memory_fraction(0.35)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -80,13 +85,29 @@ def main():
         'static': lambda: static_spatial_cross_attention_forward(attention, *call_args, **kwargs),
         'compact': lambda: compact(*call_args, **kwargs),
     }
-    outputs = {name: fn() for name, fn in paths.items()}
-    delta = outputs['compact'] - outputs['static']
-    metrics = dict(relative_l2=(delta.norm() / outputs['static'].norm()).item(),
-                   max_abs=delta.abs().max().item())
-    if not torch.isfinite(delta).all() or metrics['relative_l2'] > 1e-3:
-        raise RuntimeError(f'SCA outputs differ: {metrics}')
-    del outputs, delta
+    if args.shared_projection:
+        def shared():
+            return shared_projection_sca(
+                attention, call_args[0] if call_args else kwargs['query'],
+                call_args[2] if len(call_args) > 2 else kwargs['value'],
+                kwargs['reference_points_cam'],
+                kwargs['bev_mask'], kwargs['spatial_shapes'], kwargs['level_start_index'],
+                block_size=args.block_size, query_pos=kwargs.get('query_pos'),
+                residual=call_args[3] if len(call_args) > 3 else kwargs.get('residual'))
+        paths['shared'] = shared
+
+    reference = paths['static']()
+    metrics = {}
+    for name, fn in paths.items():
+        if name == 'static':
+            continue
+        delta = fn() - reference
+        errors = dict(relative_l2=(delta.norm() / reference.norm()).item(),
+                      max_abs=delta.abs().max().item())
+        if not torch.isfinite(delta).all() or errors['relative_l2'] > 1e-3:
+            raise RuntimeError(f'{name} SCA output differs: {errors}')
+        metrics[name] = errors
+    del reference, delta
     times = {name: [] for name in paths}
     for _ in range(12):
         for name, fn in paths.items():
