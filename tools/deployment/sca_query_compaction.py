@@ -45,7 +45,7 @@ def _reduce_camera_blocks(query, references, masks, sample, block_size):
 
 def shared_projection_sca(attention, query, value, references, masks,
                           spatial_shapes, level_start_index, *, block_size=1024,
-                          query_pos=None, residual=None):
+                          query_pos=None, residual=None, cuda_sampler=None):
     """Base SCA reference with one offsets/weights projection per BEV query.
 
     Batch size is one. Query has shape [1, Nq, C], value [Ncam, S, 1, C],
@@ -77,6 +77,11 @@ def shared_projection_sca(attention, query, value, references, masks,
     weights = weights.reshape(num_queries, heads, levels, points)
     camera_values = deform.value_proj(value[:, :, 0]).reshape(
         value.shape[0], value.shape[1], heads, channels // heads)
+
+    if cuda_sampler is not None:
+        slots = cuda_sampler(camera_values, references[:, 0], masks[:, 0],
+                             offsets, weights, spatial_shapes, level_start_index)
+        return attention.dropout(attention.output_proj(slots.unsqueeze(0))) + residual
 
     def sample(camera, indices, refs):
         locations = (refs[:, None, None, None, :, :] + offsets[indices]).reshape(

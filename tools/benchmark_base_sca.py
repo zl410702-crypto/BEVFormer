@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare dense and reference compact SCA on the same Base layer inputs."""
 import argparse
+import ctypes
 import json
 import statistics
 import time
@@ -22,6 +23,30 @@ from export_bevformer_stateful_onnx import prepare_runtime_meta, tensor_inputs
 from run_golden_sample import find_sample_index, import_plugin, validate_pipeline_item
 
 
+def load_cuda_sampler(path):
+    library = ctypes.CDLL(str(path.resolve()))
+    launch = library.launchBaseSharedSCA
+    launch.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_int] * 8
+    launch.restype = ctypes.c_int
+
+    def sample(value, refs, mask, offsets, weights, shapes, starts):
+        cameras, spatial, heads, channels = value.shape
+        queries, _, levels, points = weights.shape
+        packed = torch.empty((queries, cameras + 1), device=value.device, dtype=torch.int)
+        output = value.new_empty((queries, heads * channels))
+        tensors = [x.contiguous() for x in
+                   (value, refs, mask, offsets, weights, shapes.int(), starts.int())]
+        status = launch(torch.cuda.current_stream().cuda_stream,
+                        *(x.data_ptr() for x in (*tensors, packed, output)),
+                        cameras, queries, spatial, heads, channels,
+                        levels, points, refs.shape[-2])
+        if status:
+            raise RuntimeError('Shared SCA CUDA launch failed')
+        return output
+
+    return sample
+
+
 class CapturedSCA(Exception):
     pass
 
@@ -32,6 +57,7 @@ def main():
     for name in ('checkpoint', 'dataroot', 'ann-file', 'golden'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--shared-projection', action='store_true')
+    parser.add_argument('--cuda-library', type=Path)
     parser.add_argument('--block-size', type=int, default=1024)
     args = parser.parse_args()
     if args.block_size <= 0:
@@ -85,16 +111,21 @@ def main():
         'static': lambda: static_spatial_cross_attention_forward(attention, *call_args, **kwargs),
         'compact': lambda: compact(*call_args, **kwargs),
     }
-    if args.shared_projection:
-        def shared():
+    if args.shared_projection or args.cuda_library:
+        def shared(cuda_sampler=None):
             return shared_projection_sca(
                 attention, call_args[0] if call_args else kwargs['query'],
                 call_args[2] if len(call_args) > 2 else kwargs['value'],
                 kwargs['reference_points_cam'],
                 kwargs['bev_mask'], kwargs['spatial_shapes'], kwargs['level_start_index'],
                 block_size=args.block_size, query_pos=kwargs.get('query_pos'),
-                residual=call_args[3] if len(call_args) > 3 else kwargs.get('residual'))
-        paths['shared'] = shared
+                residual=call_args[3] if len(call_args) > 3 else kwargs.get('residual'),
+                cuda_sampler=cuda_sampler)
+        if args.shared_projection:
+            paths['shared'] = shared
+        if args.cuda_library:
+            sampler = load_cuda_sampler(args.cuda_library)
+            paths['shared_cuda'] = lambda: shared(sampler)
 
     reference = paths['static']()
     metrics = {}
