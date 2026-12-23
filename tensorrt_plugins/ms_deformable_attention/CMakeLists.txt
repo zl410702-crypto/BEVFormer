@@ -40,6 +40,7 @@ if(BEVFORMER_TRT_VERSION)
 endif()
 
 add_library(bevformer_msda_plugin SHARED
+  base_shared_sca_plugin.cpp
   ms_deformable_attention_plugin.cpp
   ms_deformable_attention_kernel.cu)
 target_include_directories(bevformer_msda_plugin PUBLIC
