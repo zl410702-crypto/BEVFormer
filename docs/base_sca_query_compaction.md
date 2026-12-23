@@ -45,3 +45,16 @@ RTX 3090 使用第二帧 Golden 的第 0 层真实输入。PyTorch FP32
 实际插件还需对比 FP16 和按块复用临时缓冲的方式，避免一次存下整层中间结果。
 单层测速入口支持 `--shared-projection --block-size 1024`。
 共享方案的数值与速度待服务器实测。
+
+## CUDA 原型与 TensorRT 单节点验证
+
+同一 Golden 第 2 帧、Encoder 第 0 层，RTX 3090 FP32 中位耗时为
+全量 43.87 ms、原版压紧 12.53 ms、PyTorch 共享投影分块 17.83 ms、
+共享投影加 CUDA 可见相机列表与采样归约 8.17 ms。
+CUDA 路径相对全量的输出相对 L2 为 7.95e-7，最大绝对误差为 7.86e-4。
+计时包含投影和输出归约。共享投影由 PyTorch 执行。
+
+TensorRT 8.5.3 的 BaseSharedSCA 插件接收投影后的特征、偏移、权重和
+INT32 0/1 可见性 mask，在 GPU 内构建每个 query 的可见相机列表。
+合成单节点 Engine 已通过序列化、加载和推理，覆盖单相机、
+双相机合并和无相机可见三种情况。整网 Engine 延迟与精度待验证。

@@ -176,7 +176,7 @@ namespace
 {
 // Per-query lists keep the original camera order and require no host readback.
 __global__ void packVisibleCameras(int queries, int cameras, int anchors,
-    bool const* mask, int32_t* packed)
+    int32_t const* mask, int32_t* packed)
 {
     int const q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= queries) return;
@@ -233,7 +233,7 @@ __global__ void sampleSharedSCA(float const* value, float const* refs,
 
 // Standalone prototype ABI for single-layer comparison before TRT integration.
 extern "C" int launchBaseSharedSCA(cudaStream_t stream, float const* value,
-    float const* refs, bool const* mask, float const* offsets, float const* weights,
+    float const* refs, int32_t const* mask, float const* offsets, float const* weights,
     int32_t const* shapes, int32_t const* starts, int32_t* packed, float* output,
     int cameras, int queries, int spatial, int heads, int channels,
     int levels, int points, int anchors)

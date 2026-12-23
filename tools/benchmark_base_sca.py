@@ -35,7 +35,7 @@ def load_cuda_sampler(path):
         packed = torch.empty((queries, cameras + 1), device=value.device, dtype=torch.int)
         output = value.new_empty((queries, heads * channels))
         tensors = [x.contiguous() for x in
-                   (value, refs, mask, offsets, weights, shapes.int(), starts.int())]
+                   (value, refs, mask.int(), offsets, weights, shapes.int(), starts.int())]
         status = launch(torch.cuda.current_stream().cuda_stream,
                         *(x.data_ptr() for x in (*tensors, packed, output)),
                         cameras, queries, spatial, heads, channels,

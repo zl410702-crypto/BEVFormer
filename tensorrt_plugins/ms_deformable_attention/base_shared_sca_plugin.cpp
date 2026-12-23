@@ -5,7 +5,7 @@
 #include <string>
 
 extern "C" int launchBaseSharedSCA(cudaStream_t, float const*, float const*,
-    bool const*, float const*, float const*, int32_t const*, int32_t const*,
+    int32_t const*, float const*, float const*, int32_t const*, int32_t const*,
     int32_t*, float*, int, int, int, int, int, int, int, int);
 
 namespace
@@ -60,7 +60,7 @@ public:
         int32_t count, int32_t outputs) noexcept override
     {
         if (count != 7 || outputs != 1 || pos < 0 || pos > count) return false;
-        auto const type = pos == 2 ? DataType::kBOOL :
+        auto const type = pos == 2 ? DataType::kINT32 :
             (pos == 5 || pos == 6 ? DataType::kINT32 : DataType::kFLOAT);
         return in[pos].type == type && in[pos].format == TensorFormat::kLINEAR;
     }
@@ -77,7 +77,7 @@ public:
     {
         if (!valid(d) || !work) return 1;
         return launchBaseSharedSCA(stream, static_cast<float const*>(x[0]),
-            static_cast<float const*>(x[1]), static_cast<bool const*>(x[2]),
+            static_cast<float const*>(x[1]), static_cast<int32_t const*>(x[2]),
             static_cast<float const*>(x[3]), static_cast<float const*>(x[4]),
             static_cast<int32_t const*>(x[5]), static_cast<int32_t const*>(x[6]),
             static_cast<int32_t*>(work), static_cast<float*>(y[0]),
